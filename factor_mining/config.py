@@ -58,6 +58,10 @@ DEFAULT_MINING_CONFIG = {
         "icir_weight": 0.01,
         "value_cache_size": 512,
         "ic_decay_windows": [1, 5, 10, 20],
+        "enable_fee": True,
+        "fee_rate": 0.001,
+        "l2_max_turnover": None,
+        "l2_min_net_sharpe": None,
     },
     "template": {
         "windows": [5, 10, 20, 40, 60, 120],
@@ -123,6 +127,11 @@ def validate_mining_config(config):
     if len(decay_window_list) == 0 or min(decay_window_list) < 1:
         raise ValueError("evaluator.ic_decay_windows 必须为非空正整数列表。")
     config["evaluator"]["ic_decay_windows"] = sorted(set(decay_window_list))
+    config["evaluator"]["enable_fee"] = bool(config["evaluator"].get("enable_fee", True))
+    if float(config["evaluator"]["fee_rate"]) < 0.0:
+        raise ValueError("evaluator.fee_rate 不能为负数。")
+    if config["evaluator"].get("l2_max_turnover") is not None and float(config["evaluator"]["l2_max_turnover"]) <= 0.0:
+        raise ValueError("evaluator.l2_max_turnover 必须为正数。")
     if int(config["gp"]["n_jobs"]) < 1:
         raise ValueError("gp.n_jobs 必须为正整数。")
     return config

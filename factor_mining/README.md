@@ -31,14 +31,21 @@ python -m factor_mining.runner mine-template \
 python -m factor_mining.runner mine-gp \
   --snapshot data/factor_mining/snapshot_<fp>/snapshot.json --mode cross_sectional --warm-start
 
-# 4. 查询与导出因子
+# 4. 查询与导出因子（支持 standard 与 tradition 两种格式）
 python -m factor_mining.runner list-factors --mode time_series
 python -m factor_mining.runner export-factors \
   --snapshot data/factor_mining/snapshot_<fp>/snapshot.json --output-dir data/factor_mining/export
+python -m factor_mining.runner export-factors \
+  --snapshot data/factor_mining/snapshot_<fp>/snapshot.json --output-dir data/factor_mining/export_tradition \
+  --format tradition --fund-code 008115
 
-# 5. 在留出测试段复评已入库因子
+# 5. 在留出测试段复评已入库因子（支持 --fee-rate / --disable-fee 切换交易成本）
 python -m factor_mining.runner reevaluate \
   --snapshot data/factor_mining/snapshot_<fp>/snapshot.json --mode time_series --segment test
+
+# 6. 将导出的 tradition 契约文件直接接入 tradition/factor_analysis 流程 2～5
+python -m tradition.runner research stability \
+  --factor-selection-path data/factor_mining/export_tradition/factor_selection_008115_<date>_fm0000.json
 ```
 
 ## 运行测试

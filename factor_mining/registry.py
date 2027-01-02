@@ -321,3 +321,81 @@ class FactorRegistry:
         with meta_path.open("w", encoding="utf-8") as output_file:
             json.dump(meta_payload, output_file, ensure_ascii=False, indent=2)
         return parquet_path, meta_path
+
+    def export_for_tradition(self, panel, output_dir, fund_code=None, mode=None, status=None, top_k=20):
+        from factor_mining import ast_engine
+        from factor_mining.evaluator import compute_factor_values
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        code_list = [str(item) for item in panel.codes]
+        if fund_code is None:
+            if panel.N != 1:
+                raise ValueError("多标的面板导出 tradition 格式必须指定 fund_code。")
+            target_code = code_list[0]
+            asset_index = 0
+        else:
+            target_code = str(fund_code).strip()
+            if target_code not in code_list:
+                raise ValueError(f"面板中不存在标的: {target_code}")
+            asset_index = code_list.index(target_code)
+        factor_list = self.list_factors(mode=mode, status=status, limit=int(top_k))
+        if len(factor_list) == 0:
+            raise ValueError("注册表中没有可导出的因子。")
+        dates = pd.to_datetime(panel.dates)
+        export_dict = {
+            "date": dates,
+            panel.target_field: panel.target_price()[:, asset_index].astype(float),
+        }
+        record_dict = {}
+        factor_id_list = []
+        for factor in factor_list:
+            factor_id = str(factor["factor_id"])
+            node = ast_engine.from_dict(factor["ast"])
+            values = compute_factor_values(node, panel.fields, factor["post_process"]) * int(factor["direction"])
+            export_dict[factor_id] = values[:, asset_index].astype(float)
+            factor_id_list.append(factor_id)
+            record_dict[factor_id] = {
+                "candidate_label": factor_id,
+                "factor_group": "factor_mining",
+                "factor_name": factor_id,
+                "factor_param_dict": {
+                    "expression": factor["expression"],
+                    "direction": int(factor["direction"]),
+                    "mode": factor["mode"],
+                },
+                "binding_mode": "factor_mining",
+                "bound_field_name_list": [str(field) for field in factor["fields"]],
+                "bound_source_column_list": [str(field) for field in factor["fields"]],
+                "selected": True,
+            }
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        normalized_code = target_code.zfill(6) if target_code.isdigit() else target_code
+        path_code = "fm0000"
+        parquet_path = output_dir / f"data_preprocess_{normalized_code}_{date_str}_{path_code}.parquet"
+        selection_path = output_dir / f"factor_selection_{normalized_code}_{date_str}_{path_code}.json"
+        pd.DataFrame(export_dict).to_parquet(parquet_path, index=False)
+        selection_payload = {
+            "path_code": path_code,
+            "fund_code": normalized_code,
+            "source": "factor_mining",
+            "snapshot_fingerprint": panel.meta.get("fingerprint", ""),
+            "factor_selection_output": {
+                "fund_code": normalized_code,
+                "data_mode": "feature_matrix",
+                "preprocess_path": str(parquet_path.resolve()),
+                "preprocess_metadata_path": None,
+                "analysis_date": date_str,
+                "target_nav_column": panel.target_field,
+                "factor_group_list": ["factor_mining"],
+                "candidate_factor_name_list": factor_id_list,
+                "selected_factor_name_list": factor_id_list,
+                "selected_candidate_label_list": factor_id_list,
+                "candidate_count": len(factor_id_list),
+                "selected_count": len(factor_id_list),
+                "record_dict": record_dict,
+            },
+        }
+        with selection_path.open("w", encoding="utf-8") as output_file:
+            json.dump(selection_payload, output_file, ensure_ascii=False, indent=2)
+        return parquet_path, selection_path

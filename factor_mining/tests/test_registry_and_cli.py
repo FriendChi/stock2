@@ -112,6 +112,38 @@ def test_cli_end_to_end_and_registry(tmp_path):
     exported_df = pd.read_parquet(parquet_path)
     assert listed[0]["factor_id"] in exported_df.columns
 
+    tradition_dir = tmp_path / "export_tradition"
+    trad_parquet, trad_selection = cli_main(
+        [
+            "export-factors",
+            "--snapshot",
+            str(meta_path),
+            "--output-dir",
+            str(tradition_dir),
+            "--registry",
+            str(db_path),
+            "--mode",
+            "cross_sectional",
+            "--format",
+            "tradition",
+            "--fund-code",
+            "F000",
+        ]
+    )
+    assert trad_parquet.exists() and trad_selection.exists()
+    selection_input = json.loads(trad_selection.read_text(encoding="utf-8"))
+    selection_output = selection_input["factor_selection_output"]
+    assert selection_input["path_code"] == "fm0000"
+    assert selection_output["fund_code"] == "F000"
+    assert selection_output["target_nav_column"] == "close"
+    assert selection_output["preprocess_path"] == str(trad_parquet.resolve())
+    selected_records = [rec for rec in selection_output["record_dict"].values() if rec.get("selected")]
+    assert len(selected_records) == len(listed)
+    trad_df = pd.read_parquet(trad_parquet)
+    assert "date" in trad_df.columns and "close" in trad_df.columns
+    for rec in selected_records:
+        assert rec["candidate_label"] in trad_df.columns
+
     re_res = cli_main(
         [
             "reevaluate",

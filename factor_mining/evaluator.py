@@ -8,6 +8,7 @@ from factor_mining.data_panel import compute_forward_return
 from factor_mining.metrics import (
     cs_daily_ic,
     cs_group_return,
+    cs_turnover_and_return,
     flat_abs_corr,
     lag1_autocorr,
     monotonicity,
@@ -15,6 +16,7 @@ from factor_mining.metrics import (
     one_sided_p_value,
     summarize,
     ts_asset_ic,
+    ts_turnover_and_return,
 )
 from factor_mining.operators import InvalidExpressionError, apply_post_process
 from factor_mining.splitter import build_mining_split
@@ -51,11 +53,15 @@ class BaseFactorEvaluator:
         self.ast_config = dict(config["ast"])
         self.post_process_config = dict(config["post_process"])
         self.forward_window = int(config["label"]["forward_window"])
+        self.execution_lag = int(config["label"]["execution_lag"])
+        self.effective_fee_rate = float(self.eval_config["fee_rate"]) if bool(self.eval_config.get("enable_fee", True)) else 0.0
         self.split = build_mining_split(panel.T, config["split"], resolve_purge_gap(config))
         self.dev_end = int(self.split["dev_end"])
         self.full_train = (0, int(self.split["valid_start"]) - int(self.split["purge_gap"]))
         self.valid_region = (int(self.split["valid_start"]), self.dev_end)
-        full_label = compute_forward_return(panel.target_price(), self.forward_window, int(config["label"]["execution_lag"]))
+        self.full_price = panel.target_price()
+        self.price = self.full_price[: self.dev_end]
+        full_label = compute_forward_return(self.full_price, self.forward_window, self.execution_lag)
         self.full_label = full_label
         self.label = full_label[: self.dev_end]
         self.decay_windows = sorted(set([int(w) for w in self.eval_config["ic_decay_windows"]] + [self.forward_window]))
@@ -83,6 +89,9 @@ class BaseFactorEvaluator:
         raise NotImplementedError
 
     def segment_z_score(self, values, segment, direction):
+        raise NotImplementedError
+
+    def segment_cost_metrics(self, values, direction, segment, use_full=False):
         raise NotImplementedError
 
     def extra_l2_checks(self, values, direction, fold_detail_list):
@@ -248,6 +257,17 @@ class BaseFactorEvaluator:
         metrics["autocorr"] = autocorr
         if not np.isfinite(autocorr) or autocorr < float(cfg["l2_min_autocorr"]):
             record["reasons"].append(f"autocorr={autocorr:.3f}")
+        cost_metrics = self.segment_cost_metrics(values, direction, self.valid_region, use_full=False)
+        metrics.update(cost_metrics)
+        metrics["effective_fee_rate"] = self.effective_fee_rate
+        if cfg.get("l2_max_turnover") is not None:
+            turnover_val = cost_metrics["turnover"]
+            if not np.isfinite(turnover_val) or turnover_val > float(cfg["l2_max_turnover"]):
+                record["reasons"].append(f"turnover={turnover_val:.4f}")
+        if cfg.get("l2_min_net_sharpe") is not None:
+            net_sharpe_val = cost_metrics["net_sharpe"]
+            if not np.isfinite(net_sharpe_val) or net_sharpe_val < float(cfg["l2_min_net_sharpe"]):
+                record["reasons"].append(f"net_sharpe={net_sharpe_val:.3f}")
         extra_metrics, extra_reasons = self.extra_l2_checks(values, direction, fold_detail_list)
         metrics.update(extra_metrics)
         record["reasons"].extend(extra_reasons)
@@ -296,7 +316,15 @@ class BaseFactorEvaluator:
         finally:
             self.label = original_label
         ic_decay = self.compute_ic_decay(values, direction, segment, use_full=use_full)
-        return {"ic": float(direction * ic), "z_score": float(z_score), "p_value": one_sided_p_value(z_score), "ic_decay": ic_decay}
+        cost_metrics = self.segment_cost_metrics(values, direction, segment, use_full=use_full)
+        return {
+            "ic": float(direction * ic),
+            "z_score": float(z_score),
+            "p_value": one_sided_p_value(z_score),
+            "ic_decay": ic_decay,
+            "effective_fee_rate": self.effective_fee_rate,
+            **cost_metrics,
+        }
 
 
 class TimeSeriesEvaluator(BaseFactorEvaluator):
@@ -317,6 +345,18 @@ class TimeSeriesEvaluator(BaseFactorEvaluator):
             return float("nan")
         effective_size = max(n_obs / float(self.forward_window), 1.0)
         return float(direction * ic * math.sqrt(effective_size))
+
+    def segment_cost_metrics(self, values, direction, segment, use_full=False):
+        price = self.full_price if use_full else self.price
+        return ts_turnover_and_return(
+            direction * values,
+            price,
+            segment[0],
+            segment[1],
+            execution_lag=self.execution_lag,
+            fee_rate=self.effective_fee_rate,
+            min_obs=int(self.eval_config["min_obs"]),
+        )
 
     def extra_l2_checks(self, values, direction, fold_detail_list):
         if self.panel.N < 2:
@@ -355,6 +395,20 @@ class CrossSectionalEvaluator(BaseFactorEvaluator):
             return float("nan")
         effective_size = max(summary["count"] / float(self.forward_window), 1.0)
         return float(direction * summary["mean"] / summary["std"] * math.sqrt(effective_size))
+
+    def segment_cost_metrics(self, values, direction, segment, use_full=False):
+        price = self.full_price if use_full else self.price
+        return cs_turnover_and_return(
+            direction * values,
+            price,
+            segment[0],
+            segment[1],
+            n_groups=int(self.eval_config["n_groups"]),
+            min_assets=int(self.eval_config["min_assets"]),
+            execution_lag=self.execution_lag,
+            fee_rate=self.effective_fee_rate,
+            min_obs=int(self.eval_config["min_obs"]),
+        )
 
     def extra_l2_checks(self, values, direction, fold_detail_list):
         group_mean = cs_group_return(

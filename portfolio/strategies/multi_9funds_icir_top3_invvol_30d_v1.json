@@ -1,0 +1,74 @@
+{
+  "strategy_id": "multi_9funds_icir_top3_invvol_30d_v1",
+  "name": "9基金跨资产低波趋势轮动策略 v1",
+  "description": "基于样本内系统化去重4因子、ICIR加权截面排名、Top-3波动率倒数加权与30日低频调仓的绝对收益型多基金轮动策略。",
+  "tags": [
+    "multi_fund",
+    "cross_sectional",
+    "icir_weighted",
+    "inverse_volatility",
+    "locked"
+  ],
+  "created_at": "2027-01-02 14:14:45",
+  "updated_at": "2027-01-02 14:14:45",
+  "universe": {
+    "001593": "创业板",
+    "003376": "广发中债7-10年国开债",
+    "007301": "半导体",
+    "007339": "沪深300",
+    "007883": "医药",
+    "008115": "红利低波",
+    "008702": "黄金",
+    "012700": "证券",
+    "012832": "新能源"
+  },
+  "factors": [
+    "neg_vol_120",
+    "breakout_40",
+    "risk_adj_mom_120",
+    "sharpe_trend_60"
+  ],
+  "factor_weights": {
+    "neg_vol_120": 0.406,
+    "breakout_40": 0.209,
+    "risk_adj_mom_120": 0.194,
+    "sharpe_trend_60": 0.191
+  },
+  "combine_method": "icir_weighted_rank",
+  "portfolio_config": {
+    "top_k": 3,
+    "weighting_method": "inverse_volatility",
+    "vol_window": 20,
+    "max_single_weight": 0.5,
+    "max_total_weight": 1.0,
+    "rebalance_freq": 30,
+    "rebalance_on_weight_change_only": true,
+    "min_rebalance_weight_diff": 0.02
+  },
+  "risk_config": {
+    "enabled": true,
+    "drawdown_control": {
+      "enabled": true,
+      "max_drawdown_threshold": -0.05,
+      "recovery_drawdown_threshold": -0.02,
+      "cooldown_days": 10,
+      "breaker_position_cap": 0.5
+    }
+  },
+  "metrics_snapshot": {
+    "sample_range": "2022-03-02 ~ 2026-12-28",
+    "is_range": "2022-03-02 ~ 2025-07-16",
+    "oos_range": "2025-07-17 ~ 2026-12-28",
+    "is_annual_return": 0.0665,
+    "is_max_drawdown": -0.0222,
+    "is_sharpe": 2.07,
+    "oos_annual_return": 0.179,
+    "oos_max_drawdown": -0.0236,
+    "oos_sharpe": 2.65,
+    "oos_calmar": 7.57,
+    "full_annual_return": 0.0738,
+    "full_max_drawdown": -0.0411,
+    "full_sharpe": 1.48,
+    "full_penalty_redemption_fee": 0.0
+  }
+}

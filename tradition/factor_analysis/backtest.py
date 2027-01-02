@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from risk_control import DrawdownBreaker, apply_volatility_targeting, build_risk_control_config
 from tradition.config import build_tradition_config
 from tradition.factor_engine import normalize_factor_series, rolling_zscore
 from tradition.factor_library import build_raw_factor_series
@@ -129,23 +130,155 @@ def build_target_position_series(score_series, position_function_name, function_
     )
 
 
-def execute_continuous_position_backtest(price_series, target_position_series, init_cash, fees):
+def _resolve_redemption_fee_rate(holding_days, redemption_fee_tiers):
+    holding_days = int(holding_days)
+    for tier in list(redemption_fee_tiers):
+        max_holding_days = tier.get("max_holding_days")
+        if max_holding_days is None or holding_days < int(max_holding_days):
+            return float(tier.get("fee_rate", 0.0))
+    return 0.0
+
+
+def execute_continuous_position_backtest(price_series, target_position_series, init_cash, fees, cost_config=None, risk_config=None):
     price_series = pd.Series(price_series, copy=True).astype(float).dropna()
-    target_position_series = pd.Series(target_position_series, copy=True).astype(float).reindex(price_series.index).ffill().fillna(0.0)
-    asset_return_series = price_series.pct_change().fillna(0.0)
-    held_position_series = target_position_series.shift(1).fillna(0.0)
-    turnover_series = target_position_series.diff().abs().fillna(target_position_series.abs())
-    strategy_return_series = held_position_series * asset_return_series - float(fees) * turnover_series
-    equity_curve = float(init_cash) * (1.0 + strategy_return_series).cumprod()
-    trade_count = int((turnover_series > 1e-12).sum())
-    return {
-        "equity_curve": equity_curve.astype(float),
-        "position_series": target_position_series.astype(float),
+    target_position_series = pd.Series(target_position_series, copy=True).astype(float).reindex(price_series.index).ffill().fillna(0.0).clip(lower=0.0, upper=1.0)
+    risk_enabled = isinstance(risk_config, dict) and bool(risk_config.get("enabled", False))
+    resolved_risk_config = build_risk_control_config(risk_config) if risk_enabled else None
+    vol_scaled_days = 0
+    if risk_enabled:
+        target_position_series, scale_series = apply_volatility_targeting(
+            price_series=price_series,
+            target_position_series=target_position_series,
+            vol_config=resolved_risk_config["volatility_targeting"],
+        )
+        vol_scaled_days = int((scale_series < 1.0 - 1e-12).sum())
+
+    cost_enabled = isinstance(cost_config, dict) and bool(cost_config.get("enabled", False))
+    dd_enabled = risk_enabled and bool(resolved_risk_config["drawdown_control"].get("enabled", True))
+    if not cost_enabled and not dd_enabled:
+        asset_return_series = price_series.pct_change().fillna(0.0)
+        held_position_series = target_position_series.shift(1).fillna(0.0)
+        turnover_series = target_position_series.diff().abs().fillna(target_position_series.abs())
+        strategy_return_series = held_position_series * asset_return_series - float(fees) * turnover_series
+        equity_curve = float(init_cash) * (1.0 + strategy_return_series).cumprod()
+        trade_count = int((turnover_series > 1e-12).sum())
+        result = {
+            "equity_curve": equity_curve.astype(float),
+            "position_series": target_position_series.astype(float),
+            "trade_count": trade_count,
+        }
+        if risk_enabled:
+            result["risk_summary"] = {
+                "vol_scaled_days": vol_scaled_days,
+                "trigger_count": 0,
+                "breaker_active_days": 0,
+            }
+        return result
+
+    effective_cost_config = cost_config if cost_enabled else {
+        "purchase_fee": float(fees),
+        "redemption_fee_tiers": [{"max_holding_days": None, "fee_rate": float(fees)}],
+        "penalty_holding_days": 0,
+        "execution_delay_days": 1,
+    }
+    execution_delay_days = max(0, int(effective_cost_config.get("execution_delay_days", 1)))
+    purchase_fee = max(0.0, float(effective_cost_config.get("purchase_fee", 0.0)))
+    redemption_fee_tiers = list(effective_cost_config.get("redemption_fee_tiers", []))
+    penalty_holding_days = int(effective_cost_config.get("penalty_holding_days", 7))
+    effective_target_series = target_position_series.shift(execution_delay_days).fillna(0.0) if execution_delay_days > 0 else target_position_series
+    breaker = DrawdownBreaker(resolved_risk_config["drawdown_control"]) if dd_enabled else None
+
+    cash = float(init_cash)
+    lots = []
+    equity_values = []
+    actual_positions = []
+    trade_count = 0
+    total_purchase_fee = 0.0
+    total_redemption_fee = 0.0
+    total_penalty_redemption_fee = 0.0
+    total_turnover = 0.0
+
+    for current_date, price in price_series.items():
+        price = float(price)
+        current_ts = pd.Timestamp(current_date)
+        total_shares = sum(lot[1] for lot in lots)
+        total_equity = cash + total_shares * price
+        target_pos = float(effective_target_series.loc[current_date])
+        if breaker is not None:
+            breaker.update(total_equity)
+            target_pos = breaker.apply_position_cap(target_pos)
+        target_value = target_pos * total_equity
+        current_value = total_shares * price
+        delta_value = target_value - current_value
+
+        if delta_value > 1e-12 and cash > 1e-12 and price > 0.0:
+            buy_amount = min(delta_value, cash)
+            fee = buy_amount * purchase_fee
+            net_buy_amount = max(0.0, buy_amount - fee)
+            new_shares = net_buy_amount / price
+            if new_shares > 0.0:
+                lots.append([current_ts, new_shares])
+            cash -= buy_amount
+            total_purchase_fee += fee
+            if total_equity > 0.0:
+                total_turnover += buy_amount / total_equity
+            trade_count += 1
+        elif delta_value < -1e-12 and total_shares > 1e-12 and price > 0.0:
+            shares_to_sell = min(abs(delta_value) / price, total_shares)
+            remaining_to_sell = shares_to_sell
+            sold_shares_total = 0.0
+            while remaining_to_sell > 1e-12 and len(lots) > 0:
+                lot_date, lot_shares = lots[0]
+                sell_shares = min(remaining_to_sell, lot_shares)
+                holding_days = max(0, int((current_ts - lot_date).days))
+                redemption_rate = _resolve_redemption_fee_rate(holding_days, redemption_fee_tiers)
+                gross_proceeds = sell_shares * price
+                fee = gross_proceeds * redemption_rate
+                cash += gross_proceeds - fee
+                total_redemption_fee += fee
+                if holding_days < penalty_holding_days:
+                    total_penalty_redemption_fee += fee
+                remaining_to_sell -= sell_shares
+                sold_shares_total += sell_shares
+                if lot_shares - sell_shares <= 1e-12:
+                    lots.pop(0)
+                else:
+                    lots[0][1] = lot_shares - sell_shares
+            if total_equity > 0.0 and sold_shares_total > 0.0:
+                total_turnover += (sold_shares_total * price) / total_equity
+            if sold_shares_total > 1e-12:
+                trade_count += 1
+
+        final_shares = sum(lot[1] for lot in lots)
+        final_equity = cash + final_shares * price
+        equity_values.append(final_equity)
+        actual_positions.append((final_shares * price / final_equity) if final_equity > 0.0 else 0.0)
+
+    equity_curve = pd.Series(equity_values, index=price_series.index, dtype=float)
+    position_series = pd.Series(actual_positions, index=price_series.index, dtype=float)
+    result = {
+        "equity_curve": equity_curve,
+        "position_series": position_series,
         "trade_count": trade_count,
     }
+    if cost_enabled:
+        result["cost_summary"] = {
+            "total_purchase_fee": float(total_purchase_fee),
+            "total_redemption_fee": float(total_redemption_fee),
+            "total_penalty_redemption_fee": float(total_penalty_redemption_fee),
+            "total_fee": float(total_purchase_fee + total_redemption_fee),
+            "total_turnover": float(total_turnover),
+        }
+    if risk_enabled:
+        dd_summary = breaker.get_summary() if breaker is not None else {"trigger_count": 0, "breaker_active_days": 0}
+        result["risk_summary"] = {
+            "vol_scaled_days": vol_scaled_days,
+            **dd_summary,
+        }
+    return result
 
 
-def build_backtest_result(price_series, score_series, segment_series, position_function_name, function_param_dict, ema_span, trade_gate, init_cash, fees):
+def build_backtest_result(price_series, score_series, segment_series, position_function_name, function_param_dict, ema_span, trade_gate, init_cash, fees, cost_config=None, risk_config=None):
     segment_price_series = pd.Series(segment_series, copy=True).astype(float).dropna()
     segment_score_series = pd.Series(score_series, copy=True).reindex(segment_price_series.index)
     target_position_series = build_target_position_series(
@@ -160,8 +293,10 @@ def build_backtest_result(price_series, score_series, segment_series, position_f
         target_position_series=target_position_series,
         init_cash=init_cash,
         fees=fees,
+        cost_config=cost_config,
+        risk_config=risk_config,
     )
-    return {
+    result = {
         "sample_start": segment_price_series.index.min(),
         "sample_end": segment_price_series.index.max(),
         "trade_count": int(execution_result["trade_count"]),
@@ -169,6 +304,11 @@ def build_backtest_result(price_series, score_series, segment_series, position_f
         "equity_curve": execution_result["equity_curve"],
         "position_series": execution_result["position_series"],
     }
+    if "cost_summary" in execution_result:
+        result["cost_summary"] = dict(execution_result["cost_summary"])
+    if "risk_summary" in execution_result:
+        result["risk_summary"] = dict(execution_result["risk_summary"])
+    return result
 
 
 def build_serializable_backtest_result(backtest_result):
@@ -273,7 +413,7 @@ def select_best_strategy_trial_summary(summary_list, segment_name):
     return dict(sorted_summary_list[0])
 
 
-def run_position_function_search(position_function_config, score_series, fold_list, init_cash, fees):
+def run_position_function_search(position_function_config, score_series, fold_list, init_cash, fees, cost_config=None, risk_config=None):
     optuna_module = load_optuna_module()
     position_function_config = dict(position_function_config)
     train_trial_summary_list = []
@@ -301,6 +441,8 @@ def run_position_function_search(position_function_config, score_series, fold_li
                     trade_gate=trade_gate,
                     init_cash=init_cash,
                     fees=fees,
+                    cost_config=cost_config,
+                    risk_config=risk_config,
                 )
             )
         train_result = build_aggregated_backtest_result(train_fold_result_list)
@@ -351,6 +493,8 @@ def run_position_function_search(position_function_config, score_series, fold_li
                     trade_gate=float(train_summary["trade_gate"]),
                     init_cash=init_cash,
                     fees=fees,
+                    cost_config=cost_config,
+                    risk_config=risk_config,
                 )
             )
         valid_result = build_aggregated_backtest_result(valid_fold_result_list)
@@ -442,6 +586,13 @@ def run_strategy_backtest(config_override=None):
     position_function_config_list = build_position_function_config_list(
         score_series=score_series.reindex(dev_series.index).dropna(),
     )
+    trade_cost_config = config.get("trade_cost_config")
+    risk_control_config = config.get("risk_control_config")
+    cost_kwargs = {}
+    if isinstance(trade_cost_config, dict) and bool(trade_cost_config.get("enabled", False)):
+        cost_kwargs["cost_config"] = trade_cost_config
+    if isinstance(risk_control_config, dict) and bool(risk_control_config.get("enabled", False)):
+        cost_kwargs["risk_config"] = risk_control_config
     position_function_search_output = {}
     function_trial_summary_list = []
     for position_function_config in position_function_config_list:
@@ -452,6 +603,7 @@ def run_strategy_backtest(config_override=None):
             fold_list=fold_list,
             init_cash=float(config["init_cash"]),
             fees=float(config["fees"]),
+            **cost_kwargs,
         )
         best_valid_trial_summary = dict(function_search_output["best_valid_trial_summary"])
         test_result = build_backtest_result(
@@ -464,6 +616,7 @@ def run_strategy_backtest(config_override=None):
             trade_gate=float(best_valid_trial_summary["trade_gate"]),
             init_cash=float(config["init_cash"]),
             fees=float(config["fees"]),
+            **cost_kwargs,
         )
         function_summary = dict(best_valid_trial_summary)
         function_summary["candidate_label_list"] = list(input_candidate_label_list)
@@ -498,6 +651,7 @@ def run_strategy_backtest(config_override=None):
         trade_gate=float(best_strategy_valid_summary["trade_gate"]),
         init_cash=float(config["init_cash"]),
         fees=float(config["fees"]),
+        **cost_kwargs,
     )
     plot_path = save_equity_curve_plot(
         equity_curve=final_plot_result["equity_curve"],

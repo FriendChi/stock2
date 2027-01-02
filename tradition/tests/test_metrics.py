@@ -37,3 +37,11 @@ def test_compute_return_metrics_positive_rf_lowers_sharpe():
     metrics_without_rf = compute_return_metrics(equity_curve)
     metrics_with_rf = compute_return_metrics(equity_curve, rf_series=rf_series)
     assert metrics_with_rf["sharpe"] < metrics_without_rf["sharpe"]
+
+
+def test_compute_return_metrics_contains_calmar_and_sortino():
+    metrics = compute_return_metrics([100.0, 105.0, 100.0, 108.0, 112.0])
+    assert "calmar" in metrics
+    assert "sortino" in metrics
+    assert metrics["calmar"] > 0.0
+    assert metrics["sortino"] > 0.0

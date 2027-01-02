@@ -44,6 +44,10 @@ def _load_config_override(args):
         override.setdefault("gp", {})["population_size"] = int(args.population_size)
     if getattr(args, "n_jobs", None) is not None:
         override.setdefault("gp", {})["n_jobs"] = int(args.n_jobs)
+    if getattr(args, "fee_rate", None) is not None:
+        override.setdefault("evaluator", {})["fee_rate"] = float(args.fee_rate)
+    if getattr(args, "disable_fee", False):
+        override.setdefault("evaluator", {})["enable_fee"] = False
     return build_mining_config(override)
 
 
@@ -104,9 +108,14 @@ def cmd_list_factors(args):
         icir_text = f"{item['valid_icir']:.3f}" if item["valid_icir"] is not None else "nan"
         decay_ratio = item["metrics"].get("ic_oos_decay_ratio")
         decay_text = f"{decay_ratio:.3f}" if decay_ratio is not None else "nan"
+        turnover = item["metrics"].get("turnover")
+        turnover_text = f"{turnover:.3f}" if turnover is not None else "nan"
+        net_sharpe = item["metrics"].get("net_sharpe")
+        net_sharpe_text = f"{net_sharpe:.3f}" if net_sharpe is not None else "nan"
         print(
             f"{item['factor_id']} | {item['status']} | fitness={item['fitness']:.4f} "
-            f"| valid_ic={item['valid_ic_mean']} | icir={icir_text} | oos_decay={decay_text} | expr={item['expression']}"
+            f"| valid_ic={item['valid_ic_mean']} | icir={icir_text} | oos_decay={decay_text} "
+            f"| turn={turnover_text} | net_sr={net_sharpe_text} | expr={item['expression']}"
         )
     return factor_list
 
@@ -125,13 +134,23 @@ def cmd_export_factors(args):
     config = _load_config_override(args)
     panel = load_snapshot(args.snapshot)
     with FactorRegistry(config["output"]["registry_path"]) as registry:
-        parquet_path, meta_path = registry.export_factors(
-            panel=panel,
-            output_dir=args.output_dir,
-            mode=args.mode,
-            status=args.status,
-            top_k=int(args.top_k),
-        )
+        if getattr(args, "format", "standard") == "tradition":
+            parquet_path, meta_path = registry.export_for_tradition(
+                panel=panel,
+                output_dir=args.output_dir,
+                fund_code=getattr(args, "fund_code", None),
+                mode=args.mode,
+                status=args.status,
+                top_k=int(args.top_k),
+            )
+        else:
+            parquet_path, meta_path = registry.export_factors(
+                panel=panel,
+                output_dir=args.output_dir,
+                mode=args.mode,
+                status=args.status,
+                top_k=int(args.top_k),
+            )
     print(f"已导出: {parquet_path} 和 {meta_path}")
     return parquet_path, meta_path
 
@@ -159,7 +178,11 @@ def cmd_reevaluate(args):
             registry.record_evaluation(item["factor_id"], fingerprint, args.segment, res)
             results.append({"factor_id": item["factor_id"], **res})
             decay_items = ",".join(f"{k}d:{v:.3f}" for k, v in res.get("ic_decay", {}).items())
-            print(f"{item['factor_id']} | segment={args.segment} | ic={res['ic']:.4f} | p={res['p_value']:.4g} | decay=[{decay_items}]")
+            print(
+                f"{item['factor_id']} | segment={args.segment} | ic={res['ic']:.4f} "
+                f"| p={res['p_value']:.4g} | turn={res['turnover']:.3f} | net_sr={res['net_sharpe']:.3f} "
+                f"| decay=[{decay_items}]"
+            )
     return results
 
 
@@ -187,6 +210,8 @@ def build_parser():
         p.add_argument("--registry", default=None)
         p.add_argument("--config", default=None)
         p.add_argument("--seed", type=int, default=None)
+        p.add_argument("--fee-rate", type=float, default=None)
+        p.add_argument("--disable-fee", action="store_true")
         p.add_argument("--quiet", action="store_true")
         if name == "mine-gp":
             p.add_argument("--generations", type=int, default=None)
@@ -214,6 +239,8 @@ def build_parser():
     p_exp.add_argument("--mode", choices=["time_series", "cross_sectional"], default=None)
     p_exp.add_argument("--status", default=None)
     p_exp.add_argument("--top-k", type=int, default=20)
+    p_exp.add_argument("--format", choices=["standard", "tradition"], default="standard")
+    p_exp.add_argument("--fund-code", default=None)
     p_exp.set_defaults(func=cmd_export_factors)
 
     p_re = subparsers.add_parser("reevaluate")
@@ -224,6 +251,8 @@ def build_parser():
     p_re.add_argument("--config", default=None)
     p_re.add_argument("--status", default=None)
     p_re.add_argument("--limit", type=int, default=50)
+    p_re.add_argument("--fee-rate", type=float, default=None)
+    p_re.add_argument("--disable-fee", action="store_true")
     p_re.set_defaults(func=cmd_reevaluate)
 
     return parser

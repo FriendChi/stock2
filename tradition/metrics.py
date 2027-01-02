@@ -40,6 +40,8 @@ def compute_return_metrics(equity_curve, rf_series=None):
             "annual_volatility": 0.0,
             "sharpe": 0.0,
             "max_drawdown": 0.0,
+            "calmar": 0.0,
+            "sortino": 0.0,
         }
 
     annual_factor = 252.0
@@ -63,12 +65,22 @@ def compute_return_metrics(equity_curve, rf_series=None):
     except ImportError:
         pass
 
+    downside_returns = excess_returns[excess_returns < 0.0]
+    sortino = 0.0
+    if len(downside_returns) > 0:
+        downside_std = float(np.sqrt(np.mean(np.square(downside_returns.to_numpy(dtype=float)))) * np.sqrt(annual_factor))
+        if downside_std > 0.0:
+            sortino = float(excess_returns.mean() * annual_factor / downside_std)
+    calmar = float(annual_return / abs(max_drawdown)) if max_drawdown < 0.0 else 0.0
+
     return {
         "cumulative_return": cumulative_return,
         "annual_return": annual_return,
         "annual_volatility": annual_volatility,
         "sharpe": sharpe,
         "max_drawdown": max_drawdown,
+        "calmar": calmar,
+        "sortino": sortino,
     }
 
 

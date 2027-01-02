@@ -162,3 +162,120 @@ def multiple_testing_pass(p_value_list, n_trials, alpha, method):
     passed = np.zeros(p_array.size, dtype=bool)
     passed[order[: last_index + 1]] = True
     return passed
+
+
+def _daily_return_matrix(price):
+    price = np.asarray(price, dtype=float)
+    ret = np.full_like(price, np.nan, dtype=float)
+    if price.shape[0] < 2:
+        return ret
+    prev = price[:-1]
+    curr = price[1:]
+    valid = np.isfinite(prev) & np.isfinite(curr) & (np.abs(prev) > EPS)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ret[1:] = np.where(valid, curr / prev - 1.0, np.nan)
+    return ret
+
+
+def _annualized_sharpe(return_series):
+    series = np.asarray(return_series, dtype=float)
+    series = series[np.isfinite(series)]
+    if series.size < 2:
+        return float("nan")
+    std = float(series.std(ddof=0))
+    if std <= EPS:
+        return 0.0
+    return float(series.mean() / std * math.sqrt(252.0))
+
+
+def _compound_return(return_series):
+    series = np.asarray(return_series, dtype=float)
+    series = series[np.isfinite(series)]
+    if series.size == 0:
+        return float("nan")
+    clipped = np.clip(series, -0.999999, None)
+    return float(np.prod(1.0 + clipped) - 1.0)
+
+
+def ts_turnover_and_return(factor, price, start, end, execution_lag=1, fee_rate=0.001, min_obs=30):
+    lag = max(int(execution_lag), 0) + 1
+    daily_ret = _daily_return_matrix(price)
+    factor_seg = np.asarray(factor[start:end], dtype=float)
+    ret_seg = daily_ret[start:end]
+    if factor_seg.shape[0] <= lag:
+        return {"turnover": float("nan"), "gross_return": float("nan"), "net_return": float("nan"), "gross_sharpe": float("nan"), "net_sharpe": float("nan")}
+    turnover_list = []
+    gross_ret_list = []
+    net_ret_list = []
+    gross_sharpe_list = []
+    net_sharpe_list = []
+    for asset_idx in range(factor_seg.shape[1]):
+        sig = factor_seg[:-lag, asset_idx]
+        ret = ret_seg[lag:, asset_idx]
+        valid = np.isfinite(sig) & np.isfinite(ret)
+        if int(valid.sum()) < max(int(min_obs), 2):
+            continue
+        pos = np.full_like(sig, np.nan, dtype=float)
+        ranks = rankdata(sig[valid])
+        pos[valid] = (ranks - 0.5) / float(ranks.size)
+        pos_valid = pos[valid]
+        ret_valid = ret[valid]
+        turn = np.abs(np.diff(pos_valid, prepend=0.0))
+        gross = pos_valid * ret_valid
+        net = gross - float(fee_rate) * turn
+        turnover_list.append(float(turn.mean()))
+        gross_ret_list.append(_compound_return(gross))
+        net_ret_list.append(_compound_return(net))
+        gross_sharpe_list.append(_annualized_sharpe(gross))
+        net_sharpe_list.append(_annualized_sharpe(net))
+    if len(turnover_list) == 0:
+        return {"turnover": float("nan"), "gross_return": float("nan"), "net_return": float("nan"), "gross_sharpe": float("nan"), "net_sharpe": float("nan")}
+    return {
+        "turnover": float(np.nanmean(turnover_list)),
+        "gross_return": float(np.nanmean(gross_ret_list)),
+        "net_return": float(np.nanmean(net_ret_list)),
+        "gross_sharpe": float(np.nanmean(gross_sharpe_list)),
+        "net_sharpe": float(np.nanmean(net_sharpe_list)),
+    }
+
+
+def cs_turnover_and_return(factor, price, start, end, n_groups=5, min_assets=3, execution_lag=1, fee_rate=0.001, min_obs=30):
+    lag = max(int(execution_lag), 0) + 1
+    daily_ret = _daily_return_matrix(price)
+    factor_seg = np.asarray(factor[start:end], dtype=float)
+    ret_seg = daily_ret[start:end]
+    if factor_seg.shape[0] <= lag:
+        return {"turnover": float("nan"), "gross_return": float("nan"), "net_return": float("nan"), "gross_sharpe": float("nan"), "net_sharpe": float("nan")}
+    sig = factor_seg[:-lag]
+    ret = ret_seg[lag:]
+    n_days, n_assets = sig.shape
+    weights = np.zeros((n_days, n_assets), dtype=float)
+    valid_days = np.zeros(n_days, dtype=bool)
+    min_req = max(int(min_assets), 2)
+    q = max(int(n_groups), 2)
+    for t in range(n_days):
+        mask = np.isfinite(sig[t]) & np.isfinite(ret[t])
+        count = int(mask.sum())
+        if count < min_req:
+            continue
+        k = max(1, count // q)
+        idx = np.nonzero(mask)[0]
+        order = idx[np.argsort(sig[t, idx], kind="mergesort")]
+        weights[t, order[:k]] = -1.0 / float(k)
+        weights[t, order[-k:]] = 1.0 / float(k)
+        valid_days[t] = True
+    if int(valid_days.sum()) < max(int(min_obs), 2):
+        return {"turnover": float("nan"), "gross_return": float("nan"), "net_return": float("nan"), "gross_sharpe": float("nan"), "net_sharpe": float("nan")}
+    w_valid = weights[valid_days]
+    r_valid = np.where(np.isfinite(ret[valid_days]), ret[valid_days], 0.0)
+    prev_w = np.vstack([np.zeros((1, n_assets), dtype=float), w_valid[:-1]])
+    turn = 0.5 * np.abs(w_valid - prev_w).sum(axis=1)
+    gross = (w_valid * r_valid).sum(axis=1)
+    net = gross - float(fee_rate) * turn
+    return {
+        "turnover": float(turn.mean()),
+        "gross_return": _compound_return(gross),
+        "net_return": _compound_return(net),
+        "gross_sharpe": _annualized_sharpe(gross),
+        "net_sharpe": _annualized_sharpe(net),
+    }

@@ -247,3 +247,95 @@ def test_apply_position_change_gate():
     assert gated.iloc[2] == 0.10  # abs(0.10 - 0.0) > 0.05
     assert gated.iloc[3] == 0.10  # abs(0.08 - 0.10) < 0.05
     assert gated.iloc[4] == 0.20  # abs(0.20 - 0.10) > 0.05
+
+
+def test_execute_continuous_position_backtest_realistic_penalty_redemption():
+    dates = pd.date_range("2024-01-01", periods=6, freq="D")
+    price_series = pd.Series([1.0] * 6, index=dates)
+    target_position = pd.Series([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], index=dates)
+    cost_config = {
+        "enabled": True,
+        "purchase_fee": 0.0015,
+        "redemption_fee_tiers": [
+            {"max_holding_days": 7, "fee_rate": 0.015},
+            {"max_holding_days": 30, "fee_rate": 0.005},
+            {"max_holding_days": None, "fee_rate": 0.0},
+        ],
+        "penalty_holding_days": 7,
+        "execution_delay_days": 1,
+    }
+    result = factor_analysis.backtest.execute_continuous_position_backtest(
+        price_series=price_series,
+        target_position_series=target_position,
+        init_cash=10000.0,
+        fees=0.001,
+        cost_config=cost_config,
+    )
+    cost_summary = result["cost_summary"]
+    assert np.isclose(cost_summary["total_purchase_fee"], 15.0)
+    assert np.isclose(cost_summary["total_redemption_fee"], 9985.0 * 0.015)
+    assert np.isclose(cost_summary["total_penalty_redemption_fee"], cost_summary["total_redemption_fee"])
+    assert np.isclose(result["equity_curve"].iloc[-1], 9985.0 * (1.0 - 0.015))
+    assert result["trade_count"] == 2
+
+
+def test_execute_continuous_position_backtest_realistic_tier_after_7_days_and_fifo():
+    dates = pd.date_range("2024-01-01", periods=9, freq="D")
+    price_series = pd.Series([1.0] * 9, index=dates)
+    target_position = pd.Series([0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 0.5], index=dates)
+    cost_config = {
+        "enabled": True,
+        "purchase_fee": 0.0,
+        "redemption_fee_tiers": [
+            {"max_holding_days": 7, "fee_rate": 0.015},
+            {"max_holding_days": 30, "fee_rate": 0.005},
+            {"max_holding_days": None, "fee_rate": 0.0},
+        ],
+        "penalty_holding_days": 7,
+        "execution_delay_days": 0,
+    }
+    result = factor_analysis.backtest.execute_continuous_position_backtest(
+        price_series=price_series,
+        target_position_series=target_position,
+        init_cash=10000.0,
+        fees=0.001,
+        cost_config=cost_config,
+    )
+    cost_summary = result["cost_summary"]
+    assert np.isclose(cost_summary["total_penalty_redemption_fee"], 0.0)
+    assert np.isclose(cost_summary["total_redemption_fee"], 5000.0 * 0.005)
+    assert np.isclose(result["equity_curve"].iloc[-1], 10000.0 - 25.0)
+    assert result["trade_count"] == 3
+
+
+def test_execute_continuous_position_backtest_with_risk_control_breaker():
+    dates = pd.date_range("2024-01-01", periods=8, freq="D")
+    price_series = pd.Series([1.0, 1.0, 0.85, 0.70, 0.65, 0.60, 0.60, 0.60], index=dates)
+    target_position = pd.Series([1.0] * 8, index=dates)
+    risk_config = {
+        "enabled": True,
+        "volatility_targeting": {"enabled": False},
+        "drawdown_control": {
+            "enabled": True,
+            "max_drawdown_threshold": -0.10,
+            "recovery_drawdown_threshold": -0.05,
+            "cooldown_days": 5,
+            "breaker_position_cap": 0.0,
+        },
+    }
+    no_risk_result = factor_analysis.backtest.execute_continuous_position_backtest(
+        price_series=price_series,
+        target_position_series=target_position,
+        init_cash=10000.0,
+        fees=0.0,
+    )
+    risk_result = factor_analysis.backtest.execute_continuous_position_backtest(
+        price_series=price_series,
+        target_position_series=target_position,
+        init_cash=10000.0,
+        fees=0.0,
+        risk_config=risk_config,
+    )
+    assert risk_result["risk_summary"]["trigger_count"] == 1
+    assert risk_result["risk_summary"]["breaker_active_days"] >= 1
+    assert risk_result["equity_curve"].iloc[-1] > no_risk_result["equity_curve"].iloc[-1]

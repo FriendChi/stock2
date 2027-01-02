@@ -2,6 +2,8 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from risk_control.config import DEFAULT_RISK_CONTROL_CONFIG
+
 
 DEFAULT_CODE_DICT = {
     "007301": "半导体",
@@ -133,6 +135,19 @@ DEFAULT_RF_CONFIG = {
 DEFAULT_IC_AGGREGATION_MODE = "classic"
 DEFAULT_IC_EXP_WEIGHT_HALF_LIFE = 3.0
 
+DEFAULT_TRADE_COST_CONFIG = {
+    "enabled": False,
+    "purchase_fee": 0.0015,
+    "redemption_fee_tiers": [
+        {"max_holding_days": 7, "fee_rate": 0.015},
+        {"max_holding_days": 30, "fee_rate": 0.005},
+        {"max_holding_days": 365, "fee_rate": 0.0025},
+        {"max_holding_days": None, "fee_rate": 0.0},
+    ],
+    "penalty_holding_days": 7,
+    "execution_delay_days": 1,
+}
+
 
 @dataclass
 class TraditionConfig:
@@ -150,6 +165,8 @@ class TraditionConfig:
     default_strategy_name: str = "buy_and_hold"
     init_cash: float = 10000.0
     fees: float = 0.001
+    trade_cost_config: dict = field(default_factory=lambda: deepcopy(DEFAULT_TRADE_COST_CONFIG))
+    risk_control_config: dict = field(default_factory=lambda: deepcopy(DEFAULT_RISK_CONTROL_CONFIG))
     force_refresh: bool = False
     cache_prefix: str = "tradition_fund"
     ic_aggregation_mode: str = DEFAULT_IC_AGGREGATION_MODE

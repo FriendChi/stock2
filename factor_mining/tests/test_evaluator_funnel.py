@@ -107,3 +107,33 @@ def test_cross_sectional_evaluator_funnel():
     assert good_rec["metrics"]["long_short"] > 0.0
     assert good_rec["metrics"]["monotonicity"] > 0.0
     assert set(good_rec["metrics"]["ic_decay"].keys()) == {"1", "5", "10", "20"}
+    assert np.isfinite(good_rec["metrics"]["turnover"])
+    assert np.isfinite(good_rec["metrics"]["net_sharpe"])
+
+
+def test_fee_toggle_and_turnover_filter():
+    panel = _make_ts_panel()
+    base_override = {
+        "mode": "time_series",
+        "label": {"forward_window": 5, "execution_lag": 1},
+        "split": {"min_segment_size": 30, "n_folds": 3},
+        "evaluator": {"l1_min_abs_ic": 0.05, "l2_min_valid_ic": 0.05, "fee_rate": 0.005, "enable_fee": True},
+    }
+    eval_fee_on = build_evaluator(panel, build_mining_config(base_override))
+    node = ast_engine.op("ts_mean", ast_engine.field("signal"), window=5)
+    rec_on = eval_fee_on.evaluate(node)
+    assert rec_on["stage"] == STAGE_L2_PASSED
+    assert rec_on["metrics"]["effective_fee_rate"] == 0.005
+    assert rec_on["metrics"]["net_return"] <= rec_on["metrics"]["gross_return"]
+
+    no_fee_override = {**base_override, "evaluator": {**base_override["evaluator"], "enable_fee": False}}
+    eval_fee_off = build_evaluator(panel, build_mining_config(no_fee_override))
+    rec_off = eval_fee_off.evaluate(node)
+    assert rec_off["metrics"]["effective_fee_rate"] == 0.0
+    assert np.isclose(rec_off["metrics"]["net_return"], rec_off["metrics"]["gross_return"])
+
+    strict_override = {**base_override, "evaluator": {**base_override["evaluator"], "l2_max_turnover": 1e-6}}
+    eval_strict = build_evaluator(panel, build_mining_config(strict_override))
+    rec_strict = eval_strict.evaluate(node)
+    assert rec_strict["stage"] != STAGE_L2_PASSED
+    assert any(reason.startswith("turnover=") for reason in rec_strict["reasons"])
