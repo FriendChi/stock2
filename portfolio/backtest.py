@@ -73,6 +73,13 @@ def execute_portfolio_backtest(price_df, target_weight_df, portfolio_config=None
 
     dd_enabled = bool(risk_config.get("enabled", False)) and bool(risk_config.get("drawdown_control", {}).get("enabled", True))
     breaker = DrawdownBreaker(risk_config["drawdown_control"]) if dd_enabled else None
+    vol_cfg = dict(risk_config.get("volatility_targeting", {}))
+    vol_enabled = bool(risk_config.get("enabled", False)) and bool(vol_cfg.get("enabled", False))
+    vol_window = int(vol_cfg.get("window", 20))
+    vol_target = float(vol_cfg.get("target_annual_vol", 0.15))
+    vol_annual_factor = float(vol_cfg.get("annual_factor", config["annual_factor"]))
+    vol_min_scale = float(vol_cfg.get("min_scale", 0.0))
+    vol_max_scale = float(vol_cfg.get("max_scale", 1.0))
 
     cash = float(config["init_cash"])
     lots_by_code = {code: [] for code in codes}
@@ -80,6 +87,7 @@ def execute_portfolio_backtest(price_df, target_weight_df, portfolio_config=None
 
     equity_values = []
     actual_weight_rows = []
+    vol_scale_history = []
     trade_count = 0
     total_purchase_fee = 0.0
     total_redemption_fee = 0.0
@@ -103,6 +111,19 @@ def execute_portfolio_backtest(price_df, target_weight_df, portfolio_config=None
         total_equity = cash + sum(holding_values.values())
 
         target_weights = {code: float(effective_weight_df.loc[current_date, code]) for code in codes}
+        if vol_enabled:
+            vol_scale = 1.0
+            if len(equity_values) > vol_window:
+                recent_eq = np.asarray(equity_values[-(vol_window + 1):], dtype=float)
+                if np.all(recent_eq > 0.0):
+                    recent_ret = np.diff(recent_eq) / recent_eq[:-1]
+                    realized_vol = float(np.std(recent_ret, ddof=0) * np.sqrt(vol_annual_factor))
+                    if realized_vol > 1e-12:
+                        vol_scale = float(np.clip(vol_target / realized_vol, vol_min_scale, vol_max_scale))
+            vol_scale_history.append(vol_scale)
+            if vol_scale < 1.0 - 1e-12:
+                target_weights = {code: val * vol_scale for code, val in target_weights.items()}
+
         total_target_weight = sum(target_weights.values())
         if breaker is not None:
             breaker.update(total_equity)
@@ -210,6 +231,11 @@ def execute_portfolio_backtest(price_df, target_weight_df, portfolio_config=None
             "total_turnover": float(total_turnover),
         },
     }
-    if breaker is not None:
-        result["risk_summary"] = breaker.get_summary()
+    if breaker is not None or vol_enabled:
+        risk_summary = breaker.get_summary() if breaker is not None else {}
+        if vol_enabled and len(vol_scale_history) > 0:
+            risk_summary["vol_target_avg_scale"] = float(np.mean(vol_scale_history))
+            risk_summary["vol_target_min_scale"] = float(np.min(vol_scale_history))
+            risk_summary["vol_target_active_days"] = int(sum(1 for s in vol_scale_history if s < 1.0 - 1e-12))
+        result["risk_summary"] = risk_summary
     return result

@@ -1,0 +1,79 @@
+{
+  "strategy_id": "multi_9funds_ic_top3_invvol_30d_vt15_v2",
+  "name": "9基金跨资产稳健轮动策略 v2",
+  "description": "基于样本内系统化去重2因子、IC加权截面排名、Top-3波动率倒数加权（含截断重归一化）、30日低频调仓与15%目标波动率风控的多基金轮动策略（经601组全量多时间窗分折与偏移抖动稳健选优产生）。",
+  "tags": [
+    "multi_fund",
+    "cross_sectional",
+    "ic_weighted",
+    "inverse_volatility",
+    "volatility_targeting",
+    "locked"
+  ],
+  "created_at": "2027-01-02 16:25:17",
+  "updated_at": "2027-01-02 16:25:17",
+  "universe": {
+    "001593": "创业板",
+    "003376": "广发中债7-10年国开债",
+    "007301": "半导体",
+    "007339": "沪深300",
+    "007883": "医药",
+    "008115": "红利低波",
+    "008702": "黄金",
+    "012700": "证券",
+    "012832": "新能源"
+  },
+  "factors": [
+    "neg_vol_60",
+    "breakout_60"
+  ],
+  "factor_weights": {
+    "neg_vol_60": 0.6068,
+    "breakout_60": 0.3932
+  },
+  "combine_method": "ic_weighted_rank",
+  "portfolio_config": {
+    "top_k": 3,
+    "weighting_method": "inverse_volatility",
+    "vol_window": 20,
+    "max_single_weight": 0.5,
+    "max_total_weight": 1.0,
+    "rebalance_freq": 30,
+    "rebalance_on_weight_change_only": true,
+    "min_rebalance_weight_diff": 0.02
+  },
+  "risk_config": {
+    "enabled": true,
+    "volatility_targeting": {
+      "enabled": true,
+      "target_annual_vol": 0.15,
+      "window": 20,
+      "min_scale": 0.2,
+      "max_scale": 1.0
+    },
+    "drawdown_control": {
+      "enabled": false
+    }
+  },
+  "metrics_snapshot": {
+    "sample_range": "2022-03-02 ~ 2026-12-28",
+    "is_range": "2022-03-02 ~ 2025-07-18",
+    "oos_range": "2025-07-21 ~ 2026-12-28",
+    "is_annual_return": 0.0723,
+    "is_max_drawdown": -0.0699,
+    "is_sharpe": 1.3,
+    "is_robust_score": 1.0658,
+    "oos_annual_return": 0.0657,
+    "oos_max_drawdown": -0.0491,
+    "oos_sharpe": 0.88,
+    "oos_calmar": 1.34,
+    "full_annual_return": 0.056,
+    "full_max_drawdown": -0.0699,
+    "full_sharpe": 1.0,
+    "full_calmar": 0.8,
+    "full_penalty_redemption_fee": 0.0,
+    "full_total_fee": 308.23,
+    "full_total_turnover": 14.89,
+    "full_trade_count": 99
+  }
+}

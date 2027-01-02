@@ -206,10 +206,133 @@ def combine_factors(factor_dict, factor_names, method="equal_rank", is_metrics_d
     return combined, weights
 
 
+def build_default_portfolio_configs():
+    top_k_caps = [(2, 0.6), (3, 0.5), (4, 0.45), (5, 0.4)]
+    weighting_profiles = [
+        ("equal", {"weighting_method": "equal_weight"}),
+        ("lin_s1", {"weighting_method": "score_linear", "weight_slope": 1.0}),
+        ("softmax_b2", {"weighting_method": "score_softmax", "softmax_beta": 2.0}),
+        ("score_iv", {"weighting_method": "score_inv_vol", "vol_power": 0.5}),
+        ("invvol", {"weighting_method": "inverse_volatility"}),
+    ]
+    rebalance_freqs = [20, 30]
+    risk_profiles = [
+        ("norisk", {"enabled": False}),
+        (
+            "dd8",
+            {
+                "enabled": True,
+                "volatility_targeting": {"enabled": False},
+                "drawdown_control": {
+                    "enabled": True,
+                    "max_drawdown_threshold": -0.08,
+                    "recovery_drawdown_threshold": -0.03,
+                    "cooldown_days": 5,
+                    "breaker_position_cap": 0.5,
+                },
+            },
+        ),
+        (
+            "vt15",
+            {
+                "enabled": True,
+                "volatility_targeting": {
+                    "enabled": True,
+                    "target_annual_vol": 0.15,
+                    "window": 20,
+                    "min_scale": 0.2,
+                    "max_scale": 1.0,
+                },
+                "drawdown_control": {"enabled": False},
+            },
+        ),
+    ]
+    configs = []
+    for top_k, max_single in top_k_caps:
+        for w_tag, w_cfg in weighting_profiles:
+            for freq in rebalance_freqs:
+                for r_tag, r_cfg in risk_profiles:
+                    cfg_name = f"Top{top_k}_{w_tag}_{freq}d_{r_tag}"
+                    configs.append(
+                        (
+                            cfg_name,
+                            {
+                                "top_k": top_k,
+                                **w_cfg,
+                                "max_single_weight": max_single,
+                                "rebalance_freq": freq,
+                                "risk_config": r_cfg,
+                            },
+                        )
+                    )
+    return configs
+
+
 def _evaluate_submission(price_seg, score_seg, portfolio_config):
     weight_df = build_target_weight_df(score_seg, price_seg, portfolio_config=portfolio_config)
     res = execute_portfolio_backtest(price_seg, weight_df, portfolio_config=portfolio_config)
-    return res["stats"], res["trade_count"]
+    return res["stats"], res["trade_count"], res["equity_curve"]
+
+
+def _compute_time_series_cv_metrics(equity_curve, n_folds=3, annual_factor=252.0):
+    eq = pd.Series(equity_curve, dtype=float).dropna()
+    folds = max(1, int(n_folds))
+    if len(eq) < folds * 20:
+        m = compute_portfolio_metrics(eq, annual_factor=annual_factor)
+        return float(m["sharpe"]), 0.0, float(m["sharpe"])
+    edges = np.linspace(0, len(eq), folds + 1, dtype=int)
+    sharpes = []
+    for i in range(folds):
+        seg = eq.iloc[edges[i]:edges[i + 1]]
+        if len(seg) >= 5:
+            sharpes.append(float(compute_portfolio_metrics(seg, annual_factor=annual_factor)["sharpe"]))
+    if not sharpes:
+        return 0.0, 0.0, 0.0
+    return float(np.mean(sharpes)), float(np.std(sharpes, ddof=0)), float(np.min(sharpes))
+
+
+def _evaluate_is_robust(price_seg, score_seg, portfolio_config, n_folds=3, use_phase_shift=True, std_penalty=0.5):
+    base_stats, base_trades, base_eq = _evaluate_submission(price_seg, score_seg, portfolio_config)
+    freq = int(portfolio_config.get("rebalance_freq", 20))
+    offsets = [0]
+    if use_phase_shift and freq >= 15:
+        offsets = [0, freq // 3, (2 * freq) // 3]
+
+    fold_means = []
+    fold_stds = []
+    fold_mins = []
+    phase_sharpes = []
+
+    for off in offsets:
+        if off == 0:
+            stats_i, eq_i = base_stats, base_eq
+        else:
+            cfg_off = dict(portfolio_config)
+            cfg_off["rebalance_offset"] = off
+            stats_i, _, eq_i = _evaluate_submission(price_seg, score_seg, cfg_off)
+        f_mean, f_std, f_min = _compute_time_series_cv_metrics(eq_i, n_folds=n_folds)
+        fold_means.append(f_mean)
+        fold_stds.append(f_std)
+        fold_mins.append(f_min)
+        phase_sharpes.append(float(stats_i["sharpe"]))
+
+    mean_fold_sharpe = float(np.mean(fold_means))
+    mean_fold_std = float(np.mean(fold_stds))
+    min_fold_sharpe = float(np.min(fold_mins))
+    phase_sharpe_mean = float(np.mean(phase_sharpes))
+    phase_sharpe_std = float(np.std(phase_sharpes, ddof=0))
+    robust_score = float(mean_fold_sharpe - float(std_penalty) * (mean_fold_std + phase_sharpe_std))
+    return (
+        base_stats,
+        base_trades,
+        {
+            "is_robust_score": robust_score,
+            "is_fold_sharpe_mean": mean_fold_sharpe,
+            "is_fold_sharpe_std": mean_fold_std,
+            "is_fold_sharpe_min": min_fold_sharpe,
+            "is_phase_sharpe_mean": phase_sharpe_mean,
+        },
+    )
 
 
 def run_kaggle_leaderboard(
@@ -222,8 +345,10 @@ def run_kaggle_leaderboard(
     max_abs_corr=0.70,
     combine_methods=None,
     portfolio_configs=None,
-    rank_by="sharpe",
+    rank_by="robust_score",
     benchmark_code=None,
+    cv_folds=3,
+    use_phase_shift=True,
 ):
     price_df = pd.DataFrame(price_df).copy().sort_index().astype(float)
     if len(price_df) < 60:
@@ -260,11 +385,7 @@ def run_kaggle_leaderboard(
     if combine_methods is None:
         combine_methods = list(COMBINE_METHOD_LIST)
     if portfolio_configs is None:
-        portfolio_configs = [
-            ("Top3_equal_20d", {"top_k": 3, "weighting_method": "equal_weight", "max_single_weight": 0.4, "rebalance_freq": 20, "risk_config": {"enabled": False}}),
-            ("Top3_invvol_20d", {"top_k": 3, "weighting_method": "inverse_volatility", "max_single_weight": 0.5, "rebalance_freq": 20, "risk_config": {"enabled": False}}),
-            ("Top3_invvol_10d", {"top_k": 3, "weighting_method": "inverse_volatility", "max_single_weight": 0.5, "rebalance_freq": 10, "risk_config": {"enabled": False}}),
-        ]
+        portfolio_configs = build_default_portfolio_configs()
 
     rows = []
     weights_by_method = {}
@@ -277,8 +398,14 @@ def run_kaggle_leaderboard(
         )
         weights_by_method[method] = factor_weights
         for cfg_name, cfg in portfolio_configs:
-            is_stats, is_trades = _evaluate_submission(is_price, score_full.loc[is_dates], cfg)
-            oos_stats, oos_trades = _evaluate_submission(oos_price, score_full.loc[oos_dates], cfg)
+            is_stats, is_trades, robust_info = _evaluate_is_robust(
+                is_price,
+                score_full.loc[is_dates],
+                cfg,
+                n_folds=cv_folds,
+                use_phase_shift=use_phase_shift,
+            )
+            oos_stats, oos_trades, _ = _evaluate_submission(oos_price, score_full.loc[oos_dates], cfg)
             rows.append(
                 {
                     "submission": f"{method}__{cfg_name}",
@@ -289,6 +416,11 @@ def run_kaggle_leaderboard(
                     "is_sharpe": float(is_stats["sharpe"]),
                     "is_calmar": float(is_stats["calmar"]),
                     "is_trades": int(is_trades),
+                    "is_robust_score": float(robust_info["is_robust_score"]),
+                    "is_fold_sharpe_mean": float(robust_info["is_fold_sharpe_mean"]),
+                    "is_fold_sharpe_std": float(robust_info["is_fold_sharpe_std"]),
+                    "is_fold_sharpe_min": float(robust_info["is_fold_sharpe_min"]),
+                    "is_phase_sharpe_mean": float(robust_info["is_phase_sharpe_mean"]),
                     "oos_annual_return": float(oos_stats["annual_return"]),
                     "oos_max_drawdown": float(oos_stats["max_drawdown"]),
                     "oos_sharpe": float(oos_stats["sharpe"]),
@@ -303,6 +435,7 @@ def run_kaggle_leaderboard(
     eq_w_oos = pd.DataFrame(1.0 / n_assets, index=oos_dates, columns=price_df.columns)
     eq_is = execute_portfolio_backtest(is_price, eq_w_is, portfolio_config={"risk_config": {"enabled": False}})
     eq_oos = execute_portfolio_backtest(oos_price, eq_w_oos, portfolio_config={"risk_config": {"enabled": False}})
+    eq_f_mean, eq_f_std, eq_f_min = _compute_time_series_cv_metrics(eq_is["equity_curve"], n_folds=cv_folds)
     rows.append(
         {
             "submission": "BENCHMARK__equal_weight_all",
@@ -313,6 +446,11 @@ def run_kaggle_leaderboard(
             "is_sharpe": float(eq_is["stats"]["sharpe"]),
             "is_calmar": float(eq_is["stats"]["calmar"]),
             "is_trades": int(eq_is["trade_count"]),
+            "is_robust_score": float(eq_f_mean - 0.5 * eq_f_std),
+            "is_fold_sharpe_mean": float(eq_f_mean),
+            "is_fold_sharpe_std": float(eq_f_std),
+            "is_fold_sharpe_min": float(eq_f_min),
+            "is_phase_sharpe_mean": float(eq_is["stats"]["sharpe"]),
             "oos_annual_return": float(eq_oos["stats"]["annual_return"]),
             "oos_max_drawdown": float(eq_oos["stats"]["max_drawdown"]),
             "oos_sharpe": float(eq_oos["stats"]["sharpe"]),
@@ -325,6 +463,7 @@ def run_kaggle_leaderboard(
     if benchmark_code is not None and benchmark_code in price_df.columns:
         bm_is = compute_portfolio_metrics(is_price[benchmark_code])
         bm_oos = compute_portfolio_metrics(oos_price[benchmark_code])
+        bm_f_mean, bm_f_std, bm_f_min = _compute_time_series_cv_metrics(is_price[benchmark_code], n_folds=cv_folds)
         rows.append(
             {
                 "submission": f"BENCHMARK__{benchmark_code}",
@@ -335,6 +474,11 @@ def run_kaggle_leaderboard(
                 "is_sharpe": float(bm_is["sharpe"]),
                 "is_calmar": float(bm_is["calmar"]),
                 "is_trades": 1,
+                "is_robust_score": float(bm_f_mean - 0.5 * bm_f_std),
+                "is_fold_sharpe_mean": float(bm_f_mean),
+                "is_fold_sharpe_std": float(bm_f_std),
+                "is_fold_sharpe_min": float(bm_f_min),
+                "is_phase_sharpe_mean": float(bm_is["sharpe"]),
                 "oos_annual_return": float(bm_oos["annual_return"]),
                 "oos_max_drawdown": float(bm_oos["max_drawdown"]),
                 "oos_sharpe": float(bm_oos["sharpe"]),
@@ -345,10 +489,14 @@ def run_kaggle_leaderboard(
         )
 
     lb = pd.DataFrame(rows)
-    valid_rank_cols = {"sharpe", "calmar", "annual_return"}
-    metric_key = rank_by if rank_by in valid_rank_cols else "sharpe"
-    lb["cv_rank"] = lb[f"is_{metric_key}"].rank(ascending=False, method="min").astype(int)
-    lb["private_rank"] = lb[f"oos_{metric_key}"].rank(ascending=False, method="min").astype(int)
+    if rank_by == "robust_score":
+        lb["cv_rank"] = lb["is_robust_score"].rank(ascending=False, method="min").astype(int)
+        lb["private_rank"] = lb["oos_sharpe"].rank(ascending=False, method="min").astype(int)
+    else:
+        valid_rank_cols = {"sharpe", "calmar", "annual_return"}
+        metric_key = rank_by if rank_by in valid_rank_cols else "sharpe"
+        lb["cv_rank"] = lb[f"is_{metric_key}"].rank(ascending=False, method="min").astype(int)
+        lb["private_rank"] = lb[f"oos_{metric_key}"].rank(ascending=False, method="min").astype(int)
     lb["shake_up"] = lb["cv_rank"] - lb["private_rank"]
     lb = lb.sort_values(["cv_rank", "private_rank"]).reset_index(drop=True)
 

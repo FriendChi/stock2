@@ -7,6 +7,9 @@ from tradition.config import DEFAULT_TRADE_COST_CONFIG
 DEFAULT_PORTFOLIO_CONFIG = {
     "top_k": 2,
     "weighting_method": "equal_weight",
+    "weight_slope": 1.0,
+    "softmax_beta": 2.0,
+    "vol_power": 0.5,
     "vol_window": 20,
     "annual_factor": 252.0,
     "max_single_weight": 0.5,
@@ -39,8 +42,19 @@ def validate_portfolio_config(config):
         raise ValueError("portfolio_config 必须为 dict。")
     if int(config.get("top_k", 2)) <= 0:
         raise ValueError("top_k 必须为正整数。")
-    if str(config.get("weighting_method", "equal_weight")) not in {"equal_weight", "inverse_volatility"}:
-        raise ValueError("weighting_method 仅支持 equal_weight 或 inverse_volatility。")
+    if str(config.get("weighting_method", "equal_weight")) not in {
+        "equal_weight",
+        "inverse_volatility",
+        "inv_sqrt_volatility",
+        "score_weighted",
+        "score_linear",
+        "score_softmax",
+        "score_inv_vol",
+    }:
+        raise ValueError(
+            "weighting_method 仅支持 equal_weight、inverse_volatility、inv_sqrt_volatility、"
+            "score_weighted、score_linear、score_softmax 或 score_inv_vol。"
+        )
     if int(config.get("vol_window", 20)) <= 1:
         raise ValueError("vol_window 必须大于 1。")
     max_single = float(config.get("max_single_weight", 0.5))
